@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+*.sqlite
+*.sqlite3
+.legalitas/
+.dinamicas/
+result
+.DS_Store

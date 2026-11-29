@@ -1,0 +1,21 @@
+{
+  "name": "cli-legalitas",
+  "version": "1.0.0",
+  "description": "CLI sin dependencias para el asistente de IA de Legálitas",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "legalitas": "src/legalitas.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/legalitas.test.mjs"
+  }
+}
