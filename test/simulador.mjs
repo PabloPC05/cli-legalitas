@@ -1,4 +1,4 @@
-// Servidor HTTP simulado en 127.0.0.1 para probar cli-legalitas sin tocar la web real.
+// Servidor HTTP simulado en 127.0.0.1 para probar cli-legalitas (chat + Auth.js + Keycloak + onboarding) sin tocar la web real.
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 
@@ -12,8 +12,16 @@ const mensajeHtml = (m, i) => (m.rol === "user"
 const formulario = id => `<form id="chat-input-form" hx-post="/digital-lawyer/message/${id}"><input type="hidden" name="conversation_id" value="${id}"><input type="hidden" name="csrf" value="tok&amp;1"><textarea name="text"></textarea><button>Enviar</button></form>`;
 const cookiesDe = cab => Object.fromEntries((cab ?? "").split(/;\s*/).filter(Boolean).map(c => [c.slice(0, c.indexOf("=")), c.slice(c.indexOf("=") + 1)]));
 
-export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta = false } = {}) {
-  const estado = { gen: 1, revocada: false, peticiones: 0, rechazadas: 0, mensajes_enviados: 0, rotaciones: 0 };
+export async function crearSimulador({
+  rota = false,
+  opaco = "",
+  cortarRespuesta = false,
+  conOnboarding = false,
+  ssoValido = true,
+  usuarioValido = "00000000T",
+  claveValida = "clave-demo-123"
+} = {}) {
+  const estado = { gen: 1, revocada: false, peticiones: 0, rechazadas: 0, mensajes_enviados: 0, rotaciones: 0, logins: 0, renovaciones: 0 };
   const hilos = new Map();
   const creados = new Set();
   const nuevoHilo = (titulo, mensajes = []) => {
@@ -25,7 +33,7 @@ export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta
     { rol: "user", texto: "¿Cuántos días tengo para reclamar?" },
     { rol: "ia", texto: "Tienes 20 días hábiles.\nConsulta tu convenio." }
   ]);
-  nuevoHilo("Alquiler & fianza", [{ rol: "user", texto: "Me retienen la fianza" }]);
+  nuevoHilo("Alquiler & fianza: retención indebida", [{ rol: "user", texto: "Me retienen la fianza" }]);
 
   function sesionValida(c, crudo) {
     if (opaco && crudo === opaco) {
@@ -47,6 +55,7 @@ export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta
     return true;
   }
 
+  let baseUrl = "";
   const srv = createServer((req, res) => {
     const url = new URL(req.url, "http://x");
     const cuerpo = [];
@@ -59,10 +68,61 @@ export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta
         res.writeHead(codigo, { "Content-Type": "text/html; charset=utf-8", ...cab });
         res.end(texto);
       };
+      const responderJson = (codigo, obj, cab = {}) => {
+        res.writeHead(codigo, { "Content-Type": "application/json", ...cab });
+        res.end(JSON.stringify(obj));
+      };
+
+      // --- Rutas de autenticación Auth.js + Keycloak simuladas ---
+      if (req.method === "GET" && url.pathname === "/api/auth/csrf") {
+        return responderJson(200, { csrfToken: "csrf-demo-token" }, {
+          "Set-Cookie": ["__Host-authjs.csrf-token=csrf-demo-token; Path=/; HttpOnly"]
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/api/auth/signin/keycloak") {
+        if (datos.get("csrfToken") !== "csrf-demo-token") return responder(400, "bad csrf");
+        return responderJson(200, { url: `${baseUrl}/realms/legalitas/auth` });
+      }
+      if (req.method === "GET" && url.pathname === "/realms/legalitas/auth") {
+        if (ssoValido && c.KEYCLOAK_IDENTITY === "kc-sso-ok") {
+          estado.renovaciones++;
+          return responder(302, "", { Location: `${baseUrl}/api/auth/callback/keycloak?code=sso-ok` });
+        }
+        return responder(
+          200,
+          `<html><body><form action="${baseUrl}/realms/legalitas/login-actions" method="post"><input type="hidden" name="session_code" value="sc1"><input name="username"><input type="password" name="password"><button>Entrar</button></form></body></html>`
+        );
+      }
+      if (req.method === "POST" && url.pathname === "/realms/legalitas/login-actions") {
+        if (datos.get("session_code") !== "sc1" || datos.get("username") !== usuarioValido || datos.get("password") !== claveValida) {
+          return responder(200, `<html><body><p>Credenciales incorrectas</p><form action="${baseUrl}/realms/legalitas/login-actions"><input name="username"><input type="password" name="password"></form></body></html>`);
+        }
+        estado.logins++;
+        return responder(302, "", {
+          Location: `${baseUrl}/api/auth/callback/keycloak?code=login-ok`,
+          "Set-Cookie": ["KEYCLOAK_IDENTITY=kc-sso-ok; Path=/; HttpOnly; Max-Age=15552000"]
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/api/auth/callback/keycloak") {
+        estado.gen++;
+        const destino = conOnboarding && c.onboardingComplete !== "true" ? `${baseUrl}/onboarding` : `${baseUrl}/digital-lawyer`;
+        return responder(302, "", {
+          Location: destino,
+          "Set-Cookie": token(estado.gen).map(x => `${x}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`)
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/onboarding") {
+        return responder(
+          200,
+          `<html><body><a href="/digital-lawyer" onclick="handleOnboardingClick()">Omitir</a><script>function handleOnboardingClick(){ document.cookie = 'onboardingComplete=true; path=/; max-age=31536000; SameSite=Lax'; }</script></body></html>`
+        );
+      }
+
+      // --- Rutas autenticadas del chat ---
       if (!sesionValida(c, req.headers.cookie)) {
         estado.rechazadas++;
         return responder(302, "", {
-          Location: "http://127.0.0.1/api/auth/login",
+          Location: `${baseUrl}/api/auth/login`,
           "Set-Cookie": [`${SESION}.0=; Path=/; Max-Age=0`]
         });
       }
@@ -80,7 +140,7 @@ export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta
           .filter(([id]) => !creados.has(id))
           .map(([id, h]) => `<a class="digital-lawyer-item" hx-get="/htmx/digital-lawyer/chat/${id}"><span>${esc(h.titulo)}</span></a>`)
           .join("");
-        return responder(200, `<html><body><div id="digital-lawyer-list">${items}</div></body></html>`, cab);
+        return responder(200, `<html><body><div id="digital-lawyer-list">${items}</div><textarea id="chat-input"></textarea></body></html>`, cab);
       }
       let m;
       if (req.method === "GET" && (m = /^\/htmx\/digital-lawyer\/chat\/([0-9a-f-]{36})$/.exec(url.pathname)) && hilos.has(m[1])) {
@@ -117,8 +177,9 @@ export async function crearSimulador({ rota = false, opaco = "", cortarRespuesta
 
   await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
   const { port } = srv.address();
+  baseUrl = `http://127.0.0.1:${port}`;
   return {
-    base: `http://127.0.0.1:${port}`,
+    base: baseUrl,
     sesion: opaco || token(1).join("; "),
     hiloInicial,
     estado,

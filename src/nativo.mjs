@@ -10,29 +10,78 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Fallo, enUnaLinea, imprimirJson } from "./lib/cli.mjs";
+import { Fallo, enUnaLinea, imprimirJson, plano, registrarSecreto } from "./lib/cli.mjs";
 
 const VARIABLE = "LEGALITAS_SESION";
 const BASE_REAL = "https://areaprivada.legalitas.com";
 const CHAT = "/digital-lawyer";
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SESION_PREFIX = "__Secure-authjs.session-token";
 // Solo cookies de Auth.js de areaprivada.legalitas.com (nunca cookies del cortafuegos ni de otros subdominios).
 const COOKIE_DE_SESION = /^(?:__Secure-authjs\.|__Host-authjs\.)/;
 const MAX_RESPUESTA = 2_000_000;
 
-function leerSesionCruda() {
-  if (process.env[VARIABLE]) return process.env[VARIABLE];
-  const archivo = process.env.LEGALITAS_SESION_ARCHIVO;
-  if (!archivo) return "";
-  try {
-    return readFileSync(archivo, "utf8").trim();
-  } catch (e) {
-    throw new Fallo(`no pude leer LEGALITAS_SESION_ARCHIVO (${e.code ?? e.message})`, 2);
+export const dirEstado = () => process.env.LEGALITAS_ESTADO_DIR || join(process.env.HOME || ".", ".legalitas");
+
+function extraerDeJsonSesion(obj, hostApp) {
+  const filas = Array.isArray(obj?.cookies) ? obj.cookies : [];
+  const ahora = Math.floor(Date.now() / 1000);
+  const host = hostApp.toLowerCase();
+  const tiempos = filas
+    .filter(c => c?.name?.startsWith(SESION_PREFIX) && typeof c.expires === "number")
+    .map(c => c.expires);
+  const caduca = tiempos.length ? Math.min(...tiempos) : null;
+  if (caduca !== null && caduca <= ahora) {
+    throw new Fallo("La sesión guardada ha caducado. Ejecuta `legalitas renovar` o `legalitas login`.", 1);
   }
+  const validas = filas.filter(c => {
+    if (!c?.name || !c?.domain) return false;
+    if (typeof c.expires === "number" && c.expires <= ahora) return false;
+    const dom = c.domain.toLowerCase();
+    return dom.startsWith(".") ? host === dom.slice(1) || host.endsWith(dom) : host === dom;
+  });
+  if (!validas.some(c => c.name.startsWith(SESION_PREFIX))) {
+    throw new Fallo("La sesión guardada no contiene cookies válidas. Ejecuta `legalitas login`.", 1);
+  }
+  return { valor: validas.map(c => `${c.name}=${c.value}`).join("; "), caduca };
+}
+
+function leerSesionCruda() {
+  const hostApp = new URL(base()).hostname;
+  if (process.env[VARIABLE]) {
+    registrarSecreto(process.env[VARIABLE]);
+    return { valor: process.env[VARIABLE], origen: "env", caduca: null };
+  }
+  const archivo = process.env.LEGALITAS_SESION_ARCHIVO;
+  if (archivo) {
+    let contenido;
+    try {
+      contenido = readFileSync(archivo, "utf8").trim();
+    } catch (e) {
+      throw new Fallo(`no pude leer LEGALITAS_SESION_ARCHIVO (${e.code ?? e.message})`, 2);
+    }
+    if (contenido.startsWith("{")) {
+      const { valor, caduca } = extraerDeJsonSesion(JSON.parse(contenido), hostApp);
+      registrarSecreto(valor);
+      return { valor, origen: "archivo", caduca };
+    }
+    registrarSecreto(contenido);
+    return { valor: contenido, origen: "archivo", caduca: null };
+  }
+  const local = join(dirEstado(), "sesion.json");
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(local, "utf8"));
+  } catch {
+    return null;
+  }
+  const { valor, caduca } = extraerDeJsonSesion(raw, hostApp);
+  registrarSecreto(valor);
+  return { valor, origen: "sesion", caduca };
 }
 
 export function haySesion() {
-  return Boolean(leerSesionCruda());
+  return Boolean(leerSesionCruda()?.valor);
 }
 
 function base() {
@@ -197,20 +246,24 @@ let opaco = false;
 let jarraLista = false;
 let sesionCruda = "";
 
+let sesionInfo = null;
+
 export function _reiniciar() {
   rotadas.length = 0;
   jarra = null;
   opaco = false;
   jarraLista = false;
   sesionCruda = "";
+  sesionInfo = null;
 }
 
 function prepararJarra() {
   if (jarraLista) return;
   jarraLista = true;
-  sesionCruda = leerSesionCruda();
+  sesionInfo = leerSesionCruda();
+  sesionCruda = sesionInfo?.valor ?? "";
   if (!sesionCruda) {
-    throw new Fallo("falta la sesión: configura LEGALITAS_SESION (o LEGALITAS_SESION_ARCHIVO)", 2);
+    throw new Fallo("falta la sesión: ejecuta `legalitas login` o configura LEGALITAS_SESION / LEGALITAS_SESION_ARCHIVO", 2);
   }
   const partes = sesionCruda.split("; ").filter(Boolean);
   if (partes.length && partes.every(p => /^[^=;\s]+=[^;]*$/.test(p))) {
@@ -369,7 +422,6 @@ async function listaDeHilos() {
 
 // --- estado local: envíos (idempotencia) e hilos creados aún sin mensajes -------------------------------------------
 
-const dirEstado = () => process.env.LEGALITAS_ESTADO_DIR || join(process.env.HOME || ".", ".legalitas");
 const archivoEstado = () => join(dirEstado(), "estado.json");
 
 function leerEstado() {
@@ -553,14 +605,36 @@ async function ordenes(orden, pos, op) {
   switch (orden) {
     case "estado": {
       await listaDeHilos();
-      console.log("sesión de Legálitas: vale");
+      const caduca = sesionInfo?.caduca ?? null;
+      const dias = caduca ? Math.max(0, Math.round(((caduca * 1000 - Date.now()) / 86_400_000) * 10) / 10) : null;
+      if (op.json) {
+        return imprimirJson({
+          authenticated: true,
+          source: sesionInfo?.origen ?? "env",
+          ...(caduca ? { expires_at: new Date(caduca * 1000).toISOString(), days_left: dias } : {})
+        });
+      }
+      const extra = caduca ? ` (caduca en ~${dias} días)` : "";
+      console.log(`sesión de Legálitas: vale${extra}`);
       return 0;
     }
     case "lista": {
-      const hilos = await listaDeHilos();
+      const todos = await listaDeHilos();
+      const hilos = op.limite ? todos.slice(0, op.limite) : todos;
       if (op.json) return imprimirJson(hilos);
       for (const h of hilos) console.log(`${h.conversation_id} · ${enUnaLinea(h.title, 100)}`);
       if (!hilos.length) process.stderr.write("legalitas: no hay hilos\n");
+      return 0;
+    }
+    case "buscar": {
+      const aguja = plano(pos.join(" ").trim());
+      if (!aguja) throw new Fallo("uso: legalitas buscar <texto> [--limite N] [--json]", 2);
+      const todos = await listaDeHilos();
+      const coincidencias = todos.filter(h => plano(h.title).includes(aguja));
+      const hilos = op.limite ? coincidencias.slice(0, op.limite) : coincidencias;
+      if (op.json) return imprimirJson(hilos);
+      for (const h of hilos) console.log(`${h.conversation_id} · ${enUnaLinea(h.title, 100)}`);
+      if (!hilos.length) process.stderr.write("legalitas: sin resultados\n");
       return 0;
     }
     case "leer": {
@@ -599,6 +673,7 @@ async function ordenes(orden, pos, op) {
     }
     case "nueva": {
       const id = await conCerrojo(() => crearHilo(op.id ?? randomUUID()));
+      if (op.json) return imprimirJson({ conversation_id: id });
       console.log(id);
       return 0;
     }

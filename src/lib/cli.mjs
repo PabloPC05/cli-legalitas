@@ -11,20 +11,31 @@ export class Fallo extends Error {
   }
 }
 
-/** Evita que una cookie o cabecera de sesión en variables de entorno se escape a stderr en mensajes de error. */
+const secretos = new Set();
+
+/** Registra una cadena sensible (cabecera Cookie o token) para ocultarla siempre en `stderr`. */
+export function registrarSecreto(valor) {
+  if (typeof valor !== "string" || valor.length < 8) return;
+  secretos.add(valor);
+  for (const parte of valor.split(/;\s*/)) {
+    const i = parte.indexOf("=");
+    const v = i >= 0 ? parte.slice(i + 1) : parte;
+    if (v.length >= 12) secretos.add(v);
+  }
+}
+
+/** Evita que una cookie o cabecera de sesión se escape a stderr en mensajes de error. */
 export function sanear(texto) {
   let s = String(texto ?? "");
-  const sesion = process.env.LEGALITAS_SESION;
-  if (sesion && sesion.length >= 8) {
-    s = s.split(sesion).join("[sesion-oculta]");
-    for (const parte of sesion.split(/;\s*/)) {
-      const i = parte.indexOf("=");
-      const valor = i >= 0 ? parte.slice(i + 1) : parte;
-      if (valor.length >= 12) s = s.split(valor).join("[cookie-oculta]");
-    }
+  if (process.env.LEGALITAS_SESION) registrarSecreto(process.env.LEGALITAS_SESION);
+  for (const sec of secretos) {
+    s = s.split(sec).join("[oculto]");
   }
   return s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [oculto]");
 }
+
+/** Quita acentos y mayúsculas para búsquedas tolerantes. */
+export const plano = texto => String(texto ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
 /** Una línea: espacios seguidos y saltos pasan a uno, recortada a `max` caracteres con «…». */
 export function enUnaLinea(texto, max = 160) {
@@ -81,6 +92,9 @@ const SINONIMOS = {
   status: ["estado"],
   list: ["lista"],
   ls: ["lista"],
+  search: ["buscar"],
+  find: ["buscar"],
+  query: ["buscar"],
   read: ["leer"],
   show: ["leer"],
   cat: ["leer"],
@@ -89,7 +103,13 @@ const SINONIMOS = {
   open: ["leer"],
   ask: ["preguntar"],
   new: ["nueva"],
-  create: ["nueva"]
+  create: ["nueva"],
+  signin: ["login"],
+  entrar: ["login"],
+  renew: ["renovar"],
+  refresh: ["renovar"],
+  salir: ["logout"],
+  signout: ["logout"]
 };
 
 /** ¿Es la petición de ayuda? (`--help`, `-h`, `help`, `ayuda`) */

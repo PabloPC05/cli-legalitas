@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { sanear } from "../src/lib/cli.mjs";
+import { _loginConCredenciales } from "../src/login.mjs";
 import {
   _apuntarCookies,
   _cabeceraCookie,
@@ -23,11 +24,11 @@ import { crearSimulador } from "./simulador.mjs";
 const CLI = fileURLToPath(new URL("../src/legalitas.mjs", import.meta.url));
 const SESION_PREFIX = "__Secure-authjs.session-token";
 
-function correrCli(args, env = {}) {
+function correrCli(args, env = {}, stdinTexto = null) {
   return new Promise((resolve, reject) => {
     const p = spawn(process.execPath, [CLI, ...args], {
       env: { PATH: process.env.PATH, ...env },
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: [stdinTexto === null ? "ignore" : "pipe", "pipe", "pipe"]
     });
     let stdout = "";
     let stderr = "";
@@ -35,6 +36,10 @@ function correrCli(args, env = {}) {
     p.stderr.on("data", d => (stderr += d));
     p.on("error", reject);
     p.on("close", status => resolve({ status, stdout, stderr }));
+    if (stdinTexto !== null) {
+      p.stdin.write(stdinTexto);
+      p.stdin.end();
+    }
   });
 }
 
@@ -81,14 +86,12 @@ describe("cookies y saneado", () => {
       process.env.LEGALITAS_SESION = `${SESION_PREFIX}.0=v0; ${SESION_PREFIX}.1=v1; ${SESION_PREFIX}.2=v2`;
       _reiniciar();
       _prepararJarra();
-      // 1. Solo borrado de .2: .0 y .1 permanecen intactos
       _apuntarCookies(respuestaConCookies([`${SESION_PREFIX}.2=; Path=/; Max-Age=0`]));
       let cab = _cabeceraCookie();
       assert.ok(cab.includes(`${SESION_PREFIX}.0=v0`), cab);
       assert.ok(cab.includes(`${SESION_PREFIX}.1=v1`), cab);
       assert.ok(!cab.includes(`${SESION_PREFIX}.2=`), cab);
 
-      // 2. Rotación de .0 + .1 con Max-Age sobre Expires pasado; dominio/path ajenos y Keycloak se ignoran
       _apuntarCookies(respuestaConCookies([
         `${SESION_PREFIX}.0=nuevo0; Path=/; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
         `${SESION_PREFIX}.1=nuevo1; Path=/; Max-Age=3600`,
@@ -168,8 +171,95 @@ describe("cerrojo con propietario", () => {
   });
 });
 
+describe("login, renovar y logout por HTTP", () => {
+  it("login --probe, login HTTP con onboarding, estado automático, renovar SSO y logout", async () => {
+    const sim = await crearSimulador({ conOnboarding: true });
+    const home = mkdtempSync(join(tmpdir(), "cli-legalitas-auth-"));
+    const prevBase = process.env.LEGALITAS_BASE;
+    const prevDir = process.env.LEGALITAS_ESTADO_DIR;
+    try {
+      const env = { HOME: home, LEGALITAS_BASE: sim.base };
+
+      // 1. --probe localiza el formulario sin iniciar sesión
+      let r = await correrCli(["login", "--probe"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /formulario de usuario y contraseña localizado/);
+      assert.equal(sim.estado.logins, 0);
+
+      // 2. Login HTTP completo (incluyendo salto de /onboarding)
+      process.env.LEGALITAS_BASE = sim.base;
+      process.env.LEGALITAS_ESTADO_DIR = join(home, ".legalitas");
+      const info = await _loginConCredenciales("00000000T", "clave-demo-123");
+      assert.equal(sim.estado.logins, 1);
+      assert.ok(info.caduca > Math.floor(Date.now() / 1000) + 86400 * 25);
+      const sesionFile = join(home, ".legalitas", "sesion.json");
+      assert.equal(statSync(sesionFile).mode & 0o777, 0o600);
+      assert.ok(!readFileSync(sesionFile, "utf8").includes("clave-demo-123"), "nunca guarda la contraseña");
+
+      // 3. estado --json lee automáticamente ~/.legalitas/sesion.json sin env
+      r = await correrCli(["estado", "--json"], env);
+      assert.equal(r.status, 0, r.stderr);
+      const st = JSON.parse(r.stdout);
+      assert.equal(st.authenticated, true);
+      assert.equal(st.source, "sesion");
+      assert.ok(st.days_left >= 29);
+
+      // 4. renovar sin --forzar no renueva porque aún quedan ~30 días
+      r = await correrCli(["renovar"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /no hace falta renovarla/);
+      assert.equal(sim.estado.renovaciones, 0);
+
+      // 5. renovar --forzar renueva por SSO sin contraseña
+      const genAntes = sim.estado.gen;
+      r = await correrCli(["renovar", "--forzar"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /Sesión renovada sin contraseña/);
+      assert.equal(sim.estado.renovaciones, 1);
+      assert.ok(sim.estado.gen > genAntes);
+
+      // Y estado sigue funcionando con la generación nueva
+      r = await correrCli(["estado"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /sesión de Legálitas: vale/);
+
+      // 6. logout borra sesion.json
+      r = await correrCli(["logout"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(existsSync(sesionFile), false);
+      r = await correrCli(["estado"], env);
+      assert.equal(r.status, 2);
+      assert.match(r.stderr, /legalitas login/);
+    } finally {
+      await sim.cerrar();
+      if (prevBase === undefined) delete process.env.LEGALITAS_BASE;
+      else process.env.LEGALITAS_BASE = prevBase;
+      if (prevDir === undefined) delete process.env.LEGALITAS_ESTADO_DIR;
+      else process.env.LEGALITAS_ESTADO_DIR = prevDir;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("login --cookie por stdin verifica y guarda sesion.json (0600)", async () => {
+    const sim = await crearSimulador();
+    const home = mkdtempSync(join(tmpdir(), "cli-legalitas-cookie-"));
+    const env = { HOME: home, LEGALITAS_BASE: sim.base };
+    try {
+      let r = await correrCli(["login", "--cookie"], env, `${sim.sesion}\n`);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /Sesión verificada y guardada/);
+      r = await correrCli(["estado"], env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /sesión de Legálitas: vale/);
+    } finally {
+      await sim.cerrar();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("flujo completo de la CLI contra simulador local", () => {
-  it("estado, lista, leer, preguntar, nueva, --simular, idempotencia y LEGALITAS_SESION_ARCHIVO", async () => {
+  it("estado, lista --limite, buscar sin acentos, leer, preguntar, nueva --json, --simular e idempotencia", async () => {
     const sim = await crearSimulador();
     const home = mkdtempSync(join(tmpdir(), "cli-legalitas-home-"));
     const archivoSesion = join(home, "sesion.cookie");
@@ -180,10 +270,15 @@ describe("flujo completo de la CLI contra simulador local", () => {
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /sesión de Legálitas: vale/);
 
-      r = await correrCli(["list", "--json"], env);
+      r = await correrCli(["list", "--limite", "1", "--json"], env);
       assert.equal(r.status, 0, r.stderr);
-      const hilos = JSON.parse(r.stdout);
-      assert.equal(hilos.length, 2);
+      assert.equal(JSON.parse(r.stdout).length, 1);
+
+      r = await correrCli(["buscar", "retencion", "--json"], env);
+      assert.equal(r.status, 0, r.stderr);
+      const encontrados = JSON.parse(r.stdout);
+      assert.equal(encontrados.length, 1);
+      assert.match(encontrados[0].title, /Alquiler & fianza/);
 
       r = await correrCli(["leer", sim.hiloInicial], env);
       assert.equal(r.status, 0, r.stderr);
@@ -217,10 +312,10 @@ describe("flujo completo de la CLI contra simulador local", () => {
       assert.match(r.stderr, /no se repite/);
       assert.equal(sim.estado.mensajes_enviados, 1);
 
-      // nueva + preguntar en hilo recién creado
-      r = await correrCli(["nueva", "--si"], env);
+      // nueva --json + preguntar en hilo recién creado
+      r = await correrCli(["nueva", "--si", "--json"], env);
       assert.equal(r.status, 0, r.stderr);
-      const nuevo = r.stdout.trim();
+      const { conversation_id: nuevo } = JSON.parse(r.stdout);
       assert.match(nuevo, /^[0-9a-f-]{36}$/);
       r = await correrCli(["preguntar", nuevo, "primera pregunta", "--si"], env);
       assert.equal(r.status, 0, r.stderr);
